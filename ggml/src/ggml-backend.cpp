@@ -1194,6 +1194,9 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+using ggml_backend_graph_reorder_fn = void (*)(ggml_backend_t, ggml_cgraph *);
+using ggml_backend_graph_begin_fn = void (*)(ggml_backend_t, const ggml_cgraph *);
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1201,6 +1204,8 @@ struct ggml_backend_sched {
     int n_backends;
 
     ggml_backend_t backends[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_graph_reorder_fn graph_reorder[GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_graph_begin_fn graph_begin[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_buffer_type_t bufts[GGML_SCHED_MAX_BACKENDS];
     ggml_gallocr_t galloc;
 
@@ -1514,6 +1519,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     graph->uid = ggml_graph_next_uid();
+
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (sched->graph_reorder[i] != nullptr) {
+            sched->graph_reorder[i](sched->backends[i], graph);
+        }
+    }
 
     // pass 1: assign backends to ops with pre-allocated inputs
     for (int i = 0; i < graph->n_leafs; i++) {
@@ -2429,6 +2440,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
+        if (auto reg = ggml_backend_dev_backend_reg(backends[b]->device)) {
+            sched->graph_reorder[b] = reinterpret_cast<ggml_backend_graph_reorder_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_reorder"));
+            sched->graph_begin[b] = reinterpret_cast<ggml_backend_graph_begin_fn>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_begin"));
+        }
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
@@ -2560,6 +2577,12 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
     if (!sched->is_alloc) {
         if (!ggml_backend_sched_alloc_graph(sched, graph)) {
             return GGML_STATUS_ALLOC_FAILED;
+        }
+    }
+
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (sched->graph_begin[i] != nullptr) {
+            sched->graph_begin[i](sched->backends[i], graph);
         }
     }
 

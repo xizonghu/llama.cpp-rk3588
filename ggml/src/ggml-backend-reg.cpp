@@ -66,6 +66,10 @@
 #include "ggml-blas.h"
 #endif
 
+#ifdef GGML_USE_RKNPU
+#include "ggml-rknpu/ggml-rknpu.h"
+#endif
+
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
@@ -155,6 +159,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_CANN
         register_backend(ggml_backend_cann_reg());
+#endif
+#ifdef GGML_USE_RKNPU
+        register_backend(ggml_backend_rknpu_reg());
 #endif
 #ifdef GGML_USE_BLAS
         register_backend(ggml_backend_blas_reg());
@@ -575,6 +582,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     bool silent = false;
 #endif
 
+    ggml_backend_load_best("rknpu",    silent, dir_path);
     ggml_backend_load_best("blas",     silent, dir_path);
     ggml_backend_load_best("zendnn",   silent, dir_path);  // AMD ZenDNN backend
     ggml_backend_load_best("zdnn",     silent, dir_path);  // IBM zDNN backend

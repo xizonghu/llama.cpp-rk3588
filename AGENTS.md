@@ -232,6 +232,7 @@ To conserve context space, load these resources as needed:
 Skills: reusable task workflows live in the [skills/](skills/) directory - check there for a skill matching your task before starting.
 
 General documentations:
+- Read and follow [x/AGENTS_CN.md](x/AGENTS_CN.md) and check [x/skills/](x/skills/).
 - [Contributing guidelines](CONTRIBUTING.md)
 - [Existing issues](https://github.com/ggml-org/llama.cpp/issues) and [Existing PRs](https://github.com/ggml-org/llama.cpp/pulls) - always search here first
 - [How to add a new model](docs/development/HOWTO-add-model.md)

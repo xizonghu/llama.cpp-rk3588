@@ -1,3 +1,17 @@
+# llama.cpp-rk3588
+## support models
+
+### MiniCPM5-2B
+
+Tested on RK3588 with Q8_0 weights, W8A8 inference, FP16 KV cache, and single-sequence decoding.
+
+| Context size | Prompt tokens | Generated tokens | PP (tok/s) | TG (tok/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 383 | 128 | 231.96 | 10.77 |
+| 4096 | 3967 | 128 | 114.71 | 9.91 |
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
