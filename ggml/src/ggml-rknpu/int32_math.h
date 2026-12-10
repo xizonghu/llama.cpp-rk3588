@@ -42,11 +42,7 @@ struct rknpu_i32_math {
             thread.reset();
         }
         for (auto & entry : decode_kv) {
-            rknpu_buffer_free(fd, &entry.second.keys.decode_program);
-            rknpu_buffer_free(fd, &entry.second.values.decode_program);
-            rknpu_buffer_free(fd, &entry.second.values.value_weights);
-            rknpu_buffer_free(fd, &entry.second.keys.decode_weights);
-            rknpu_buffer_free(fd, &entry.second.values.decode_weights);
+            free_kv_cache(entry.second);
         }
         rknpu_f16_exp_batch_free(decode_exp);
         rknpu_buffer_free(fd, &prefill_values_packed);
@@ -71,8 +67,6 @@ struct rknpu_i32_math {
     std::array<std::vector<int16_t>, 2> prefill_probabilities, prefill_values;
     struct kv_codes {
         std::vector<ggml_fp16_t> source;
-        const void * stamped_source = nullptr;
-        uint64_t generation = 0;
         std::array<std::vector<int8_t>, 2> codes;
         std::array<std::vector<int16_t>, 2> packed_values;
         std::array<float, 2> scales{};
@@ -93,6 +87,14 @@ struct rknpu_i32_math {
         kv_codes values;
     };
     std::unordered_map<const void *, kv_cache> decode_kv;
+
+    void free_kv_cache(kv_cache & cache) {
+        rknpu_buffer_free(fd, &cache.keys.decode_program);
+        rknpu_buffer_free(fd, &cache.values.decode_program);
+        rknpu_buffer_free(fd, &cache.values.value_weights);
+        rknpu_buffer_free(fd, &cache.keys.decode_weights);
+        rknpu_buffer_free(fd, &cache.values.decode_weights);
+    }
 
     static int padded(int count) { return (count + 3) / 4 * 4; }
 

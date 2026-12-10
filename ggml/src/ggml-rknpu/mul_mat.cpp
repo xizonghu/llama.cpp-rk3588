@@ -86,12 +86,14 @@ bool rknpu_w8a8_down(const ggml_tensor * weight) {
 }
 
 bool rknpu_w8a8_attention_output(const ggml_tensor * weight) {
-    return !std::getenv("GGML_RKNPU_TENSOR") && rknpu_weight_name(weight, ".attn_output.weight");
+    return !std::getenv("GGML_RKNPU_TENSOR") &&
+           (rknpu_weight_name(weight, ".attn_output.weight") || rknpu_weight_name(weight, ".shortconv.out_proj.weight"));
 }
 
 bool rknpu_w8a8_output(const ggml_tensor * weight) {
     return rknpu_i8_decode_supported() && !std::getenv("GGML_RKNPU_TENSOR") &&
-           std::strcmp(weight->name, "output.weight") == 0 &&
+           (std::strcmp(weight->name, "output.weight") == 0 ||
+            std::strcmp(weight->name, "token_embd.weight") == 0) &&
            weight->ne[0] <= 2048 && weight->ne[1] >= 4 * rknpu_output_chunk && weight->ne[1] <= 262144;
 }
 
@@ -418,7 +420,7 @@ static bool rknpu_w8a8_groupable(ggml_backend_dev_t device, const ggml_tensor * 
            ggml_backend_dev_supports_op(device, next);
 }
 
-void rknpu_reorder_projections(ggml_backend_dev_t device, ggml_cgraph * graph, bool before_split) {
+void rknpu_reorder_projections(ggml_backend_dev_t device, ggml_cgraph * graph) {
     if (!rknpu_w8a8_enabled() || rknpu_fp16_matmul_enabled() || std::getenv("GGML_RKNPU_TENSOR")) {
         return;
     }
@@ -441,15 +443,8 @@ void rknpu_reorder_projections(ggml_backend_dev_t device, ggml_cgraph * graph, b
             continue;
         }
 
-        if (before_split && (!v->src[0]->buffer ||
-                ggml_backend_buffer_get_type(v->src[0]->buffer) != ggml_backend_dev_buffer_type(device))) {
-            continue;
-        }
-
         // K does not read the V reshape.
-        if (!before_split) {
-            std::swap(nodes[i + 1], nodes[i + 2]);
-        }
+        std::swap(nodes[i + 1], nodes[i + 2]);
         if (i >= 3) {
             auto * q = nodes[i - 3];
             auto * q_shape = nodes[i - 2];
@@ -460,9 +455,8 @@ void rknpu_reorder_projections(ggml_backend_dev_t device, ggml_cgraph * graph, b
                     q_rope->op == GGML_OP_ROPE && q_rope->src[0] == q_shape && !q_rope->view_src &&
                     !v->buffer && v->src[0]->op == GGML_OP_NONE &&
                     rknpu_is_attention_group(qkv, 3) && ggml_backend_dev_supports_op(device, q) &&
-                    rknpu_w8a8_groupable(device, q, v, q->ne[0] + k->ne[0]) &&
-                    (!before_split || q->src[0]->buffer == v->src[0]->buffer)) {
-                // Schedule independent projections together before CPU RoPE.
+                    rknpu_w8a8_groupable(device, q, v, q->ne[0] + k->ne[0])) {
+                // Schedule independent projections together before RoPE.
                 nodes[i - 2] = k;
                 nodes[i - 1] = v;
                 nodes[i] = q_shape;
@@ -857,7 +851,7 @@ bool rknpu_mul_mat_w8a8(ggml_tensor * const * ops, int count, bool residual) {
 
     auto & context = *static_cast<rknpu_buffer *>(weight->buffer->context);
     std::lock_guard<std::mutex> lock(context.mutex);
-    if (!residual && width == 2048 && (count == 2 || rknpu_attention_weight(weight)) &&
+    if (!residual && width == 2048 &&
             rknpu_submit_parallel_supported() &&
             rknpu_mul_mat_prefill_large(context, ops, count, width, columns, extra)) return true;
     float activation_scale;
@@ -866,11 +860,11 @@ bool rknpu_mul_mat_w8a8(ggml_tensor * const * ops, int count, bool residual) {
         return false;
     }
 
-    if (residual && count == 1 && width == 6144 && columns == 2048) {
+    if (residual && count == 1 && (width == 6144 || width == 7680) && columns == 2048) {
         const std::array decode_scales{activation_scale, residual_scale};
         if (rknpu_submit_parallel_supported() &&
                 rknpu_mul_mat_prefill_large(context, ops, count, width, columns, extra, &decode_scales)) return true;
-        if (rknpu_mul_mat_residual_decode(context, static_cast<const block_q8_0 *>(weight->data),
+        if (width == 6144 && rknpu_mul_mat_residual_decode(context, static_cast<const block_q8_0 *>(weight->data),
                     width, columns, static_cast<float *>(ops[0]->data), activation_scale, residual_scale)) return true;
     }
 
@@ -1083,8 +1077,9 @@ static void rknpu_decode_cpu_tile(const int8_t * weights, const int8_t * input, 
 static bool rknpu_mul_mat_prefill_large(rknpu_buffer & context, ggml_tensor * const * ops, int op_count,
         int width, int columns, const std::array<const void *, 2> & extra, const std::array<float, 2> * decode_scales) {
     constexpr int cores = 3;
-    constexpr int rows_per_job = 128;
-    constexpr int tile_width = 2048;
+    constexpr int max_rows_per_job = 128;
+    const int rows_per_job = width == 7680 ? 64 : max_rows_per_job;
+    const int tile_width = width == 7680 ? 2560 : 2048;
     constexpr size_t command_words = 256;
     constexpr size_t bank = RKNPU_DMA_PADDING;
     // Split the contraction across cores when the full FFN Down input cannot fit in CBUF.
@@ -1291,7 +1286,7 @@ static bool rknpu_mul_mat_prefill_large(rknpu_buffer & context, ggml_tensor * co
         }
         return true;
     }
-    std::array<float, rows_per_job> scales;
+    std::array<float, max_rows_per_job> scales;
     std::array<rknpu_task, cores> tasks;
     constexpr int row_group = 4;
     for (int start = 0; start < tokens; start += rows_per_job) {
@@ -1310,7 +1305,7 @@ static bool rknpu_mul_mat_prefill_large(rknpu_buffer & context, ggml_tensor * co
             limits[w + 1] = GGML_PAD(count * (w + 1) / (workers + 1), 16);
         }
         const auto pack = [&](int begin, int end) {
-            std::array<int8_t, row_group * cores * tile_width> codes;
+            std::array<int8_t, row_group * 7680> codes;
             for (int m = begin; m < end; m += row_group) {
                 const int valid = std::min(row_group, count - m);
                 for (int i = 0; i < valid; ++i) {

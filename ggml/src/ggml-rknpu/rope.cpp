@@ -47,6 +47,53 @@ bool rknpu_supports_rope(const ggml_tensor * op) {
            ggml_get_op_params_f32(op, 7) == 0.0f && ggml_get_op_params_f32(op, 8) == 1.0f;
 }
 
+bool rknpu_supports_host_rope(const ggml_tensor * op) {
+    const auto * input = op->src[0];
+    const auto * positions = op->src[1];
+    const auto * projection = input && input->op == GGML_OP_RESHAPE ? input->src[0] : nullptr;
+    const auto * weight = projection && projection->op == GGML_OP_MUL_MAT ? projection->src[0] : nullptr;
+    const int mode = ggml_get_op_params_i32(op, 2);
+    return rknpu_w8a8_enabled() && !rknpu_fp16_matmul_enabled() && !std::getenv("GGML_RKNPU_TENSOR") &&
+           weight && rknpu_kv_buffer(weight->buffer) && rknpu_attention_weight(weight) &&
+           rknpu_supports_mul_mat(ggml_backend_buffer_get_type(weight->buffer), projection) &&
+           positions && !op->src[2] && !op->view_src && input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(input) && ggml_is_contiguous(op) && ggml_are_same_shape(input, op) &&
+           op->ne[0] == rope_width && op->ne[3] == 1 &&
+           positions->type == GGML_TYPE_I32 && ggml_is_contiguous(positions) && ggml_nelements(positions) >= op->ne[2] &&
+           ggml_get_op_params_i32(op, 1) == rope_width && ggml_get_op_params_i32(op, 15) == 0 &&
+           (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX) &&
+           ggml_get_op_params_f32(op, 7) == 0.0f;
+}
+
+void rknpu_host_rope(ggml_tensor * op) {
+    const auto * input = op->src[0];
+    const auto * positions = static_cast<const int32_t *>(op->src[1]->data);
+    const float theta_scale = std::pow(ggml_get_op_params_f32(op, 5), -2.0f / rope_width);
+    const float freq_scale = ggml_get_op_params_f32(op, 6);
+    const float attn_factor = ggml_get_op_params_f32(op, 8);
+    const bool normal = ggml_get_op_params_i32(op, 2) == GGML_ROPE_TYPE_NORMAL;
+    const int offset = normal ? 1 : rope_width / 2;
+    std::array<float, rope_width / 2> cosines, sines;
+    for (int64_t token = 0; token < op->ne[2]; ++token) {
+        float theta = positions[token];
+        for (int pair = 0; pair < rope_width / 2; ++pair) {
+            cosines[pair] = std::cos(theta * freq_scale) * attn_factor;
+            sines[pair] = std::sin(theta * freq_scale) * attn_factor;
+            theta *= theta_scale;
+        }
+        for (int64_t head = 0; head < op->ne[1]; ++head) {
+            const auto * src = static_cast<const float *>(input->data) + (token * op->ne[1] + head) * rope_width;
+            auto * dst = static_cast<float *>(op->data) + (token * op->ne[1] + head) * rope_width;
+            for (int pair = 0; pair < rope_width / 2; ++pair) {
+                const int i = normal ? 2 * pair : pair;
+                const float x = src[i], y = src[i + offset];
+                dst[i] = x * cosines[pair] - y * sines[pair];
+                dst[i + offset] = x * sines[pair] + y * cosines[pair];
+            }
+        }
+    }
+}
+
 int rknpu_find_rope_pair(ggml_cgraph * graph, int first, ggml_tensor * const * projections, ggml_tensor * (&rotations)[2]) {
     const int n_nodes = ggml_graph_n_nodes(graph);
     int found = 0;

@@ -149,7 +149,6 @@ static ggml_backend_buffer_t rknpu_buffer_wrap(ggml_backend_buffer_type_t buft, 
             std::lock_guard<std::mutex> lock(context.mutex);
             context.clear_weights();
             context.invalidate_attention_weights(tensor, offset, size);
-            rknpu_kv_invalidate(buffer, tensor);
             std::memcpy(static_cast<char *>(tensor->data) + offset, data, size);
 #ifdef GGML_RKNPU_RKNN
             if (offset == 0 && size == ggml_nbytes(tensor) && rknpu_split_weights_on_load(buffer)) {
@@ -162,7 +161,6 @@ static ggml_backend_buffer_t rknpu_buffer_wrap(ggml_backend_buffer_type_t buft, 
             std::lock_guard<std::mutex> lock(context.mutex);
             context.clear_weights();
             context.invalidate_attention_weights(tensor, offset, size);
-            rknpu_kv_invalidate(buffer, tensor);
             std::memset(static_cast<char *>(tensor->data) + offset, value, size);
         };
         iface.get_tensor = [](ggml_backend_buffer_t, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -173,7 +171,6 @@ static ggml_backend_buffer_t rknpu_buffer_wrap(ggml_backend_buffer_type_t buft, 
             std::lock_guard<std::mutex> lock(context.mutex);
             context.clear_weights();
             context.attention_weights.clear();
-            ++context.kv_clear_generation;
             ggml_backend_buffer_clear(context.host.get(), value);
         };
         return iface;
@@ -213,7 +210,10 @@ static bool rknpu_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
         return rknpu_supports_binary(op);
     }
     if (op->op == GGML_OP_ROPE) {
-        return rknpu_supports_rope(op);
+        return rknpu_supports_rope(op) || rknpu_supports_host_rope(op);
+    }
+    if (op->op == GGML_OP_SET_ROWS) {
+        return rknpu_supports_kv_write(op);
     }
     if (op->op == GGML_OP_RMS_NORM) {
         return rknpu_supports_rms_norm(op);
@@ -258,6 +258,14 @@ static ggml_backend_t rknpu_init(ggml_backend_dev_t dev, const char *) {
                 }
                 if (!rknpu_supports_op(backend->device, node)) {
                     return GGML_STATUS_FAILED;
+                }
+                if (node->op == GGML_OP_SET_ROWS) {
+                    if (!rknpu_kv_set_rows(node)) return GGML_STATUS_FAILED;
+                    continue;
+                }
+                if (node->op == GGML_OP_ROPE && !rknpu_supports_rope(node)) {
+                    rknpu_host_rope(node);
+                    continue;
                 }
                 if (node->op == GGML_OP_MUL_MAT && rknpu_fp16_matmul_enabled()) {
                     if (context.fd < 0) {
@@ -383,7 +391,9 @@ static ggml_backend_t rknpu_init(ggml_backend_dev_t dev, const char *) {
                         index += count - 1;
                         continue;
                     }
-                    if ((count > 1 || single) && rknpu_mul_mat_w8a8(ops, count, residual)) {
+                    if ((count > 1 || single || rknpu_attention_weight(node->src[0]) ||
+                            (node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 6144)) &&
+                            rknpu_mul_mat_w8a8(ops, count, residual)) {
                         index += count - 1;
                         continue;
                     }
@@ -421,6 +431,9 @@ static ggml_backend_dev_t rknpu_get_device(ggml_backend_reg_t reg, size_t index)
             return rknpu_buffer_wrap(rknpu_buft(dev), ggml_backend_cpu_buffer_from_ptr(ptr, size), true);
         };
         iface.supports_op = rknpu_supports_op;
+        iface.offload_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+            return op->op == GGML_OP_FLASH_ATTN_EXT && rknpu_supports_flash_attn(op) && op->src[1]->ne[2] == 4;
+        };
         iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
             return ggml_backend_buft_is_host(buft);
         };
@@ -453,19 +466,7 @@ ggml_backend_reg_t ggml_backend_rknpu_reg(void) {
             [](ggml_backend_reg_t) { return rknpu_name; },
             [](ggml_backend_reg_t) -> size_t { return 1; },
             rknpu_get_device,
-            [](ggml_backend_reg_t, const char * name) -> void * {
-                if (std::strcmp(name, "ggml_backend_graph_reorder") == 0) {
-                    return reinterpret_cast<void *>(+[](ggml_backend_t backend, ggml_cgraph * graph) {
-                        rknpu_reorder_projections(backend->device, graph, true);
-                    });
-                }
-                if (std::strcmp(name, "ggml_backend_graph_begin") == 0) {
-                    return reinterpret_cast<void *>(+[](ggml_backend_t backend, const ggml_cgraph * graph) {
-                        rknpu_kv_graph_begin(rknpu_buft(backend->device), graph);
-                    });
-                }
-                return nullptr;
-            },
+            nullptr,
         },
         nullptr,
     };

@@ -10,6 +10,16 @@ Tested on RK3588 with Q8_0 weights, W8A8 inference, FP16 KV cache, and single-se
 | 512 | 383 | 128 | 231.96 | 10.77 |
 | 4096 | 3967 | 128 | 114.71 | 9.91 |
 
+### LFM3-1.7B
+
+Tested on RK3588 with Q8_0 weights, W8A8 inference, FP16 KV cache, Flash Attention, and
+single-sequence decoding. TTFT and TPOT are measured from the streaming client.
+
+| Context size | Prompt tokens | Generated tokens | TTFT (ms) | TPOT (ms/token) |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 383 | 128 | 6693.73 | 80.96 |
+| 4096 | 3967 | 128 | 26551.36 | 91.89 |
+
 ---
 
 # llama.cpp

@@ -1,7 +1,6 @@
 #include "rknpu-impl.h"
 
 #include "ggml-impl.h"
-#include "kv-write.h"
 #include "int32_math.h"
 
 #include <arm_neon.h>
@@ -507,12 +506,18 @@ bool rknpu_supports_flash_attn_i8(const ggml_tensor * node) {
     const auto * v = node->src[2];
     const auto * mask = node->src[3];
     const float scale = ggml_get_op_params_f32(node, 0);
+    const bool paired_decode = q && k && v && q->ne[1] == 1 && k->ne[2] == 4 &&
+            k->ne[1] >= 1024 && k->ne[1] <= decode_slots &&
+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+            k->nb[1] == 4 * head_width * sizeof(ggml_fp16_t) && k->nb[2] == head_width * sizeof(ggml_fp16_t) &&
+            v->nb[1] == k->nb[1] && v->nb[2] == k->nb[2] && !node->src[6] && !node->src[7] &&
+            rknpu_chain_enabled() && rknpu_submit_parallel_supported();
     return q && k && v && mask && !node->src[4] && !node->src[5] &&
            ((q->type == GGML_TYPE_I8 && k->type == GGML_TYPE_I8 && v->type == GGML_TYPE_I8) ||
             (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16)) &&
            q->ne[0] == head_width && q->ne[1] > 0 && q->ne[1] <= 512 &&
            q->ne[2] == query_heads && q->ne[3] == 1 && k->ne[0] == head_width &&
-           k->ne[1] > 0 && k->ne[1] <= 131072 && k->ne[2] == kv_heads && k->ne[3] == 1 &&
+           k->ne[1] > 0 && k->ne[1] <= 131072 && (k->ne[2] == kv_heads || paired_decode) && k->ne[3] == 1 &&
            ggml_are_same_shape(k, v) && ggml_is_contiguous_rows(q) && ggml_is_contiguous_rows(k) &&
            ggml_is_contiguous_rows(v) && mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
            mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 &&
@@ -614,23 +619,21 @@ static uint16_t rknpu_flash_half_peak(const ggml_fp16_t * source, int stride, in
     return vmaxvq_u16(peak);
 }
 
-static rknpu_kv_write rknpu_flash_kv_write(const ggml_tensor * tensor) {
-    auto * root = tensor->view_src;
-    if (!root || root->data != tensor->data || root->type != tensor->type) return {};
-    return rknpu_kv_read_write(root);
-}
-
 static bool rknpu_flash_update_kv(const ggml_tensor * tensor, rknpu_i32_math::kv_codes & cache,
         int live, int padded, int value_columns = 0, bool defer_snapshot = false) {
     constexpr int stride = kv_heads * head_width;
     const auto * source = static_cast<const ggml_fp16_t *>(tensor->data);
+    const int source_stride = tensor->nb[1] / sizeof(*source);
     const size_t elements = size_t(live) * stride;
     const int saved = cache.source.size() / stride;
     const int common = std::min(saved, live);
     int previous = common;
-    const auto write = rknpu_flash_kv_write(tensor);
-    if (!defer_snapshot && write.previous && write.previous == cache.generation && cache.stamped_source == source) {
-        previous = std::min<uint32_t>(common, write.first_row);
+    if (!defer_snapshot && source_stride != stride) {
+        previous = 0;
+        while (previous < common && std::memcmp(source + size_t(previous) * source_stride,
+                cache.source.data() + size_t(previous) * stride, stride * sizeof(*source)) == 0) {
+            ++previous;
+        }
     } else if (!defer_snapshot && common && std::memcmp(source, cache.source.data(), size_t(common) * stride * sizeof(*source)) != 0) {
         previous = 0;
         int end = common;
@@ -650,7 +653,7 @@ static bool rknpu_flash_update_kv(const ggml_tensor * tensor, rknpu_i32_math::kv
         codes.resize(size_t(padded) * head_width);
         int first = 0;
         if (previous) {
-            const auto bits = rknpu_flash_half_peak(source + group * head_width, stride, previous, live);
+            const auto bits = rknpu_flash_half_peak(source + group * head_width, source_stride, previous, live);
             if (bits >= 0x7c00) {
                 if (!defer_snapshot) cache.source.clear();
                 return false;
@@ -664,14 +667,14 @@ static bool rknpu_flash_update_kv(const ggml_tensor * tensor, rknpu_i32_math::kv
             }
         }
         if (first == 0) {
-            if (!rknpu_flash_quantize_cache(source + group * head_width, stride, live, codes.data(), cache.scales[group])) {
+            if (!rknpu_flash_quantize_cache(source + group * head_width, source_stride, live, codes.data(), cache.scales[group])) {
                 if (!defer_snapshot) cache.source.clear();
                 return false;
             }
         } else {
             const auto divisor = vdupq_n_f32(cache.scales[group]);
             for (int row = first; row < live; ++row) {
-                rknpu_flash_quantize_row(source + row * stride + group * head_width, codes.data() + row * head_width, divisor);
+                rknpu_flash_quantize_row(source + row * source_stride + group * head_width, codes.data() + row * head_width, divisor);
             }
         }
         std::fill(codes.begin() + live * head_width, codes.end(), 0);
@@ -692,9 +695,13 @@ static bool rknpu_flash_update_kv(const ggml_tensor * tensor, rknpu_i32_math::kv
     }
     if (!defer_snapshot) {
         cache.source.resize(elements);
-        std::copy(source + size_t(previous) * stride, source + elements, cache.source.data() + size_t(previous) * stride);
-        cache.generation = write.generation;
-        cache.stamped_source = source;
+        if (source_stride == stride) {
+            std::copy(source + size_t(previous) * stride, source + elements, cache.source.data() + size_t(previous) * stride);
+        } else {
+            for (int row = previous; row < live; ++row) {
+                std::copy_n(source + size_t(row) * source_stride, stride, cache.source.data() + size_t(row) * stride);
+            }
+        }
     }
     return true;
 }
@@ -1987,11 +1994,10 @@ static bool rknpu_flash_decode_full(rknpu_i32_math & math, const ggml_tensor * q
     }
     constexpr int row_width = kv_heads * head_width;
     const auto * key_source = static_cast<const ggml_fp16_t *>(k->data);
+    const size_t key_stride = k->nb[1] / sizeof(*key_source);
     const size_t prefix = cache.keys.source.size();
-    const auto write = rknpu_flash_kv_write(k);
-    const bool trusted_prefix = write.previous && write.previous == cache.keys.generation &&
-            cache.keys.stamped_source == key_source;
-    const bool verify = overlap && !trusted_prefix && prefix >= 1024 * row_width &&
+    const bool verify = overlap &&
+            prefix >= 1024 * row_width &&
             prefix <= size_t(live) * row_width && cache.keys.decode_width == keys;
     bool prefix_matches = true;
     if (verify && !math.decode_keys_thread) {
@@ -2007,7 +2013,17 @@ static bool rknpu_flash_decode_full(rknpu_i32_math & math, const ggml_tensor * q
     }
     if (verify) {
         math.decode_keys_thread->submit([&] {
-            prefix_matches = std::memcmp(key_source, cache.keys.source.data(), prefix * sizeof(*key_source)) == 0;
+            if (key_stride == row_width) {
+                prefix_matches = std::memcmp(key_source, cache.keys.source.data(), prefix * sizeof(*key_source)) == 0;
+                return;
+            }
+            for (size_t row = 0; row < prefix / row_width; ++row) {
+                if (std::memcmp(key_source + row * key_stride, cache.keys.source.data() + row * row_width,
+                            row_width * sizeof(*key_source)) != 0) {
+                    prefix_matches = false;
+                    return;
+                }
+            }
         });
     }
     const auto finish_keys = [&](bool success) {
@@ -2025,9 +2041,13 @@ static bool rknpu_flash_decode_full(rknpu_i32_math & math, const ggml_tensor * q
             cache.keys.decode_width = 0;
             throw;
         }
-        std::copy(key_source + prefix, key_source + cache.keys.source.size(), cache.keys.source.data() + prefix);
-        cache.keys.generation = write.generation;
-        cache.keys.stamped_source = key_source;
+        if (key_stride == row_width) {
+            std::copy(key_source + prefix, key_source + cache.keys.source.size(), cache.keys.source.data() + prefix);
+        } else {
+            for (size_t row = prefix / row_width; row < size_t(live); ++row) {
+                std::copy_n(key_source + row * key_stride, row_width, cache.keys.source.data() + row * row_width);
+            }
+        }
         return true;
     };
     try {
@@ -2152,6 +2172,41 @@ static bool rknpu_flash_decode_full(rknpu_i32_math & math, const ggml_tensor * q
     }
     if (finish_keys(computed)) return true;
     return verify && !prefix_matches && rknpu_flash_decode_full(math, q, mask, k, v, live, keys, scale, output, cache, false);
+}
+
+static bool rknpu_flash_decode_four(rknpu_i32_math & math, const ggml_tensor * q, const ggml_tensor * k,
+        const ggml_tensor * v, const uint16_t * mask, int live, int keys, double scale, float * output) {
+    constexpr int heads_per_group = query_heads / 4;
+    std::array<float, query_heads * head_width> queries, result;
+    ggml_tensor query = *q;
+    query.data = queries.data();
+    query.nb[2] = head_width * sizeof(float);
+    ggml_tensor key = *k, value = *v;
+    key.ne[2] = value.ne[2] = kv_heads;
+    for (int pair = 0; pair < 2; ++pair) {
+        for (int group = 0; group < kv_heads; ++group) {
+            const int original = pair * kv_heads + group;
+            for (int h = 0; h < group_heads; ++h) {
+                const auto * source = static_cast<const char *>(q->data) +
+                        (original * heads_per_group + h % heads_per_group) * q->nb[2];
+                std::memcpy(queries.data() + (group * group_heads + h) * head_width, source, head_width * sizeof(float));
+            }
+        }
+        key.data = static_cast<char *>(k->data) + pair * kv_heads * k->nb[2];
+        value.data = static_cast<char *>(v->data) + pair * kv_heads * v->nb[2];
+        if (math.decode_kv.size() >= 64 && !math.decode_kv.count(key.data)) {
+            auto entry = math.decode_kv.begin();
+            math.free_kv_cache(entry->second);
+            math.decode_kv.erase(entry);
+        }
+        if (!rknpu_flash_decode_full(math, &query, mask, &key, &value, live, keys, scale,
+                    result.data(), math.decode_kv[key.data])) return false;
+        for (int group = 0; group < kv_heads; ++group) {
+            std::copy_n(result.data() + group * group_heads * head_width, heads_per_group * head_width,
+                    output + (pair * kv_heads + group) * heads_per_group * head_width);
+        }
+    }
+    return true;
 }
 
 template <int Groups = kv_heads>
@@ -2348,6 +2403,12 @@ bool rknpu_flash_attn_i8(rknpu_i32_math & math, ggml_tensor * node) {
         std::fill_n(output, size_t(queries) * query_heads * head_width, 0.0f);
         return true;
     }
+    if (k->ne[2] == 4) {
+        const int decode_keys = keys == decode_slots && max_live > keys - 256 ? keys :
+                std::max(decode_min_keys, GGML_PAD(max_live, 32));
+        return math.ensure() && rknpu_flash_decode_four(math, q, k, v, masks, max_live, decode_keys,
+                attention_scale, output);
+    }
     const int packed_keys = (max_live + 31) / 32 * 32;
     const int tile_keys = std::min(cache_tile, packed_keys);
     const auto tile_width = [&](int base) { return std::min(tile_keys, packed_keys - base); };
@@ -2460,8 +2521,6 @@ bool rknpu_flash_attn_i8(rknpu_i32_math & math, ggml_tensor * node) {
             const auto * source = static_cast<const ggml_fp16_t *>(tensor->data);
             state.source.reserve(size_t(keys) * kv_heads * head_width);
             state.source.assign(source, source + size_t(max_live) * kv_heads * head_width);
-            state.generation = rknpu_flash_kv_write(tensor).generation;
-            state.stamped_source = source;
             state.codes = std::move(codes);
             for (auto & group : state.codes) group.resize(size_t(keys) * head_width);
             state.scales = scales;
